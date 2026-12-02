@@ -1,13 +1,11 @@
 api:
   spec: authentik-openapi.yaml
-routes:
-  getCamera:
-    service: camera-service
-  getHealth:
-    service: camera-service
 services:
   camera-service:
     url: http://camera-service:8080
+    routes:
+      - getCamera
+      - getHealth
 security:
   authentik:
     client_id: "${{AUTHENTIK_CLIENT_ID}}"

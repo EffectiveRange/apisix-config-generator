@@ -87,6 +87,54 @@ class TestSecurityIntegration(TestCase):
         self.assertIn("openid-connect", result["routes"][0]["plugins"])
         self.assertNotIn("plugins", result["routes"][1])
 
+    def test_base_path_and_security_plugins_are_combined(self) -> None:
+        # Given
+        self.routing["services"]["camera"]["base_path"] = "/api"
+
+        # When
+        route = self.generator.generate(self.routing, self.spec)["routes"][0]
+
+        # Then
+        self.assertEqual(route["uri"], "/cameras/:cameraId")
+        self.assertIn("openid-connect", route["plugins"])
+        self.assertEqual(route["plugins"]["proxy-rewrite"], {"regex_uri": ["^/(.*)$", "/api/$1"]})
+
+    def test_basic_example_matches_generated_configuration(self) -> None:
+        # Given
+        examples = Path(__file__).resolve().parents[2] / "examples"
+        routing = self.generator.load_document(examples / "routing.yaml")
+        spec = self.generator.load_document(examples / "openapi.yaml")
+        expected = self.generator.load_document(examples / "apisix.yaml")
+
+        # When
+        result = self.generator.generate(routing, spec)
+
+        # Then
+        self.assertEqual(result, expected)
+
+    def test_service_route_lists_preserve_security_and_file_output(self) -> None:
+        # Given
+        self.spec["paths"]["/health"] = {"get": {"operationId": "getHealth", "security": []}}
+        self.routing["routes"]["getHealth"] = {"service": "camera"}
+        expected = self.generator.generate(self.routing, self.spec)
+        self.routing.pop("routes")
+        self.routing["services"]["camera"]["routes"] = ["getCamera", "getHealth"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            routing, spec, output = root / "routing.yaml", root / "openapi.yaml", root / "apisix.yaml"
+            routing.write_text(yaml.safe_dump(self.routing), encoding="utf-8")
+            spec.write_text(yaml.safe_dump(self.spec), encoding="utf-8")
+
+            # When
+            self.generator.generate_file(routing, output)
+
+            # Then
+            content = output.read_text(encoding="utf-8")
+            self.assertTrue(content.endswith("#END\n"))
+            self.assertEqual(yaml.safe_load(content), expected)
+            self.assertIn("openid-connect", expected["routes"][0]["plugins"])
+            self.assertNotIn("plugins", expected["routes"][1])
+
     def test_manual_plugins_conflict_at_global_and_route_levels(self) -> None:
         for location in [self.routing, self.routing["routes"]["getCamera"]]:
             with self.subTest(location=location):

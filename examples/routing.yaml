@@ -1,11 +1,11 @@
 api:
   spec: openapi.yaml
-routes:
-  getCamera:
-    service: camera-service
 services:
   camera-service:
     url: http://camera-service:8080
+    base_path: /api
+    routes:
+      - getCamera
 # Optional APISIX plugins applied to all routes. Each route may also have a
 # plugins mapping; a route-level plugin replaces that plugin's shared settings.
 plugins:

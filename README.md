@@ -3,7 +3,7 @@
 
 # apisix-config-generator
 
-A Python library for generating APISIX routing configuration from OpenAPI specification
+A tool for generating APISIX routing configuration from OpenAPI specification
 
 ## Example
 
@@ -34,12 +34,12 @@ Select the operation by `operationId` and its upstream service in [examples/rout
 ```yaml
 api:
   spec: openapi.yaml
-routes:
-  getCamera:
-    service: camera-service
 services:
   camera-service:
     url: http://camera-service:8080
+    base_path: /api
+    routes:
+      - getCamera
 plugins:
   oas-validator:
     spec_url: https://www.example.com/openapi.json
@@ -70,12 +70,80 @@ routes:
       oas-validator:
         spec_url: https://www.example.com/openapi.json
         verbose_errors: true
+    proxy-rewrite:
+        regex_uri:
+          - ^/(.*)$
+          - /api/$1
 #END
 ```
 
 The `operationId` selects the route, `{cameraId}` becomes an APISIX path
 parameter, and the service URL supplies the upstream scheme and `host:port`.
 Only operations listed in `routing.yaml` are exposed.
+
+### Associating routes with services
+
+List operationIds under `services.<name>.routes` to group routes by service,
+or under top-level `routes.<operationId>.service`. Both formats can be combined:
+
+```yaml
+services:
+  camera-service:
+    url: http://camera-service:8080
+    routes: [getCamera, createCamera]
+routes:
+  getCamera:
+    plugins:
+      limit-count:
+        count: 100
+        time_window: 60
+        rejected_code: 429
+        key: remote_addr
+  getHealth:
+    service: camera-service
+```
+
+In this example, both camera operations must exist in the OpenAPI spec.
+`getCamera` inherits its service from the service's list and adds per-route
+plugins. A top-level `service` may also repeat the same association. Assigning
+an operation to different services is an error, whether across service lists
+or between the two formats. Repeating an operation within the same service
+does not generate duplicate routes.
+
+The top-level `routes` mapping can be omitted when all operations are selected
+under services. At least one route must be selected. Top-level routes keep their
+declaration order, followed by newly selected operations in service/list order.
+Global plugins and OpenAPI security handling apply equally to both formats.
+
+### Upstream base paths
+
+Set `base_path: /api` on a service to prepend `/api` to its upstream request
+paths. The public route remains `/cameras/:cameraId`, while requests are
+forwarded to `camera-service:8080/api/cameras/<cameraId>`. APISIX uses the
+`proxy-rewrite` plugin's `regex_uri`; upstream nodes remain `host:port`.
+Query strings are preserved.
+
+A top-level route can override the service default:
+
+```yaml
+routes:
+  getCamera:
+    base_path: /v2
+services:
+  camera-service:
+    url: http://camera-service:8080
+    base_path: /api
+    routes: [getCamera]
+```
+
+An empty string or `/` disables the inherited prefix. Omitting both settings
+preserves the original request path. Base paths must be static absolute paths
+using letters, digits, `/`, `.`, `_`, `~` or `-`, without empty or dot segments;
+a single trailing slash is normalized away.
+The generator preserves other `proxy-rewrite` settings, such as headers or host,
+but rejects conflicting `uri`, `regex_uri` or `use_real_request_uri_unsafe`
+settings when a nonempty prefix is enabled. Ensure `proxy-rewrite` is enabled
+in APISIX.
 
 ## Python API
 
