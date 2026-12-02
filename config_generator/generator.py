@@ -141,12 +141,11 @@ class OpenapiConfigGenerator(ConfigGenerator):
             raise
 
     def _generate(self, routing: Mapping[str, object], spec: Mapping[str, object]) -> StandaloneConfig:
-        if not (configured_routes := mapping(routing.get("routes"), "routes")):
-            raise ConfigError("routes must not be empty")
+        services = mapping(routing.get("services"), "services")
+        configured_routes = self._configured_routes(routing, services)
 
         self._log.info("Generating configuration", route_count=len(configured_routes))
 
-        services = mapping(routing.get("services"), "services")
         defaults = mapping(routing.get("plugins", {}), "plugins")
         available = self._operations(spec)
         routes: list[RouteConfig] = []
@@ -183,6 +182,7 @@ class OpenapiConfigGenerator(ConfigGenerator):
 
             plugins = copy.deepcopy(defaults)
             plugins.update(mapping(settings.get("plugins", {}), f"Plugins for {operation_id}"))
+            self._base_path(services[service], settings, operation_id, plugins)
             plugins.update(self._security_provider.generate(operation.definition, routing, spec, operation_id, plugins))
 
             if plugins:
@@ -194,6 +194,55 @@ class OpenapiConfigGenerator(ConfigGenerator):
 
         self._log.info("Configuration generated", route_count=len(routes))
         return {"routes": routes}
+
+    def _base_path(
+        self, raw_service: object, settings: Mapping[str, object], operation_id: str, plugins: dict[str, object]
+    ) -> None:
+        service = mapping(raw_service, f"Service for {operation_id}")
+        base_path = settings.get("base_path", service.get("base_path", ""))
+        if not isinstance(base_path, str) or (
+            base_path not in {"", "/"} and (
+                not re.fullmatch(r"/[A-Za-z0-9._~/-]+", base_path)
+                or any(segment in {"", ".", ".."} for segment in base_path.strip("/").split("/"))
+                or "//" in base_path
+            )
+        ):
+            raise ConfigError(
+                f"Route {operation_id} base_path must be a static absolute path without empty or dot segments"
+            )
+        if not (prefix := base_path.rstrip("/")):
+            return
+        rewrite = mapping(plugins.get("proxy-rewrite", {}), f"proxy-rewrite for {operation_id}")
+        if rewrite.keys() & {"uri", "regex_uri", "use_real_request_uri_unsafe"}:
+            raise ConfigError(f"Route {operation_id} base_path conflicts with proxy-rewrite URI settings")
+        rewrite["regex_uri"] = ["^/(.*)$", f"{prefix}/$1"]
+        plugins["proxy-rewrite"] = rewrite
+
+    def _configured_routes(
+        self, routing: Mapping[str, object], services: Mapping[str, object]
+    ) -> dict[str, dict[str, object]]:
+        routes = {
+            operation_id: mapping(settings, f"Route {operation_id}")
+            for operation_id, settings in mapping(routing.get("routes", {}), "routes").items()
+        }
+        associations: dict[str, str] = {}
+        for name, raw_service in services.items():
+            service = mapping(raw_service, f"Service {name}")
+            if not isinstance(operation_ids := service.get("routes", []), list):
+                raise ConfigError(f"Service {name} routes must be an array of operationIds")
+            for operation_id in operation_ids:
+                if not isinstance(operation_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", operation_id):
+                    raise ConfigError(f"Service {name} routes must contain valid APISIX operationIds")
+                if operation_id in associations and associations[operation_id] != name:
+                    raise ConfigError(f"Route {operation_id} is associated with conflicting services")
+                associations[operation_id] = name
+                settings = routes.setdefault(operation_id, {})
+                if "service" in settings and settings["service"] != name:
+                    raise ConfigError(f"Route {operation_id} is associated with conflicting services")
+                settings["service"] = name
+        if not routes:
+            raise ConfigError("routes must not be empty")
+        return routes
 
     def _operations(self, spec: Mapping[str, object]) -> dict[str, Operation]:
         if not isinstance(version := spec.get("openapi"), str) or not version.startswith("3."):

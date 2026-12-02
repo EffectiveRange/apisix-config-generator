@@ -88,6 +88,204 @@ class TestGenerator(TestCase):
         # Then
         self.assertIn("security_provider", str(error.exception))
 
+    def test_service_base_path_rewrites_upstream_uri(self) -> None:
+        for base_path in ["/api", "/api/"]:
+            with self.subTest(base_path=base_path):
+                print()
+                # Given
+                self.routing["services"]["camera"]["base_path"] = base_path
+                original = copy.deepcopy(self.routing)
+
+                # When
+                route = self.generator.generate(self.routing, self.spec)["routes"][0]
+
+                # Then
+                self.assertEqual(route["uri"], "/cameras/:cameraId")
+                self.assertEqual(route["upstream"]["nodes"], {"camera-service:8080": 1})
+                self.assertEqual(route["plugins"]["proxy-rewrite"], {"regex_uri": ["^/(.*)$", "/api/$1"]})
+                self.assertEqual(self.routing, original)
+
+    def test_route_base_path_overrides_service_default(self) -> None:
+        for base_path in ["/v2/internal", "", "/"]:
+            with self.subTest(base_path=base_path):
+                print()
+                # Given
+                self.routing["services"]["camera"]["base_path"] = "/api"
+                self.routing["routes"]["getCamera"]["base_path"] = base_path
+
+                # When
+                route = self.generator.generate(self.routing, self.spec)["routes"][0]
+
+                # Then
+                if base_path in {"", "/"}:
+                    self.assertNotIn("plugins", route)
+                else:
+                    self.assertEqual(route["plugins"]["proxy-rewrite"], {
+                        "regex_uri": ["^/(.*)$", "/v2/internal/$1"],
+                    })
+
+    def test_base_path_preserves_other_rewrite_settings(self) -> None:
+        # Given
+        self.routing["services"]["camera"]["base_path"] = "/api"
+        self.routing["plugins"] = {"proxy-rewrite": {"host": "camera.internal"}, "cors": {}}
+        original = copy.deepcopy(self.routing)
+
+        # When
+        route = self.generator.generate(self.routing, self.spec)["routes"][0]
+
+        # Then
+        self.assertEqual(route["plugins"]["proxy-rewrite"], {
+            "host": "camera.internal", "regex_uri": ["^/(.*)$", "/api/$1"],
+        })
+        self.assertIn("cors", route["plugins"])
+        self.assertEqual(self.routing, original)
+
+    def test_base_path_rejects_conflicting_rewrite_settings(self) -> None:
+        for field, value in [("uri", "/other"), ("regex_uri", ["^/(.*)$", "/$1"]),
+                             ("use_real_request_uri_unsafe", True)]:
+            with self.subTest(field=field):
+                print()
+                # Given
+                self.routing["services"]["camera"]["base_path"] = "/api"
+                self.routing["plugins"] = {"proxy-rewrite": {field: value}}
+
+                # When
+                with self.assertRaises(ConfigError) as error:
+                    self.generator.generate(self.routing, self.spec)
+
+                # Then
+                self.assertIn("base_path conflicts", str(error.exception))
+
+    def test_invalid_base_paths_are_rejected(self) -> None:
+        invalid: list[object] = [
+            None, 42, "api", "http://host/api", "/api?x=1", "/api#x", "/api/$1",
+            "/api/../other", "/./api", "//api", "/api//", "/api space", "/api/{id}",
+        ]
+        for base_path in invalid:
+            with self.subTest(base_path=base_path):
+                print()
+                # Given
+                self.routing["services"]["camera"]["base_path"] = base_path
+
+                # When
+                with self.assertRaises(ConfigError) as error:
+                    self.generator.generate(self.routing, self.spec)
+
+                # Then
+                self.assertIn("base_path must be a static absolute path", str(error.exception))
+
+    def test_service_route_list_matches_existing_format(self) -> None:
+        # Given
+        expected = self.generator.generate(self.routing, self.spec)
+        self.routing.pop("routes")
+        self.routing["services"]["camera"]["routes"] = ["getCamera", "getCamera"]
+        original = copy.deepcopy(self.routing)
+
+        # When
+        result = self.generator.generate(self.routing, self.spec)
+
+        # Then
+        self.assertEqual(result, expected)
+        self.assertEqual(self.routing, original)
+
+    def test_service_lists_and_top_level_settings_are_combined(self) -> None:
+        for explicit_service in [False, True]:
+            with self.subTest(explicit_service=explicit_service):
+                print()
+                # Given
+                self.routing["services"]["camera"]["routes"] = ["getCamera"]
+                settings: dict[str, Any] = {"plugins": {"cors": {"allow_origins": "*"}}}
+                if explicit_service:
+                    settings["service"] = "camera"
+                self.routing["routes"]["getCamera"] = settings
+                self.routing["plugins"] = {"cors": {}, "limit-count": {"count": 10}}
+                original = copy.deepcopy(self.routing)
+
+                # When
+                result = self.generator.generate(self.routing, self.spec)
+
+                # Then
+                self.assertEqual(len(result["routes"]), 1)
+                self.assertEqual(result["routes"][0]["plugins"], {
+                    "cors": {"allow_origins": "*"}, "limit-count": {"count": 10},
+                })
+                self.assertEqual(self.routing, original)
+
+    def test_mixed_associations_preserve_order_and_service_selection(self) -> None:
+        # Given
+        self.spec["paths"]["/health"] = {"get": {"operationId": "getHealth"}}
+        self.spec["paths"]["/cameras"] = {"post": {"operationId": "createCamera"}}
+        self.routing["services"]["camera"]["routes"] = ["createCamera"]
+        self.routing["services"]["health"] = {"url": "https://health:8443", "routes": ["getHealth"]}
+
+        # When
+        result = self.generator.generate(self.routing, self.spec)
+
+        # Then
+        self.assertEqual([route["id"] for route in result["routes"]], ["getCamera", "createCamera", "getHealth"])
+        self.assertEqual(result["routes"][2]["upstream"]["nodes"], {"health:8443": 1})
+        self.assertEqual(self.security_provider.generate.call_count, 3)
+
+    def test_conflicting_service_associations_are_rejected(self) -> None:
+        for top_level in [False, True]:
+            with self.subTest(top_level=top_level):
+                print()
+                # Given
+                self.routing["services"]["other"] = {"url": "http://other", "routes": ["getCamera"]}
+                if top_level:
+                    self.routing["services"]["camera"].pop("routes", None)
+                    self.routing["routes"] = {"getCamera": {"service": "camera"}}
+                else:
+                    self.routing["routes"] = {}
+                    self.routing["services"]["camera"]["routes"] = ["getCamera"]
+
+                # When
+                with self.assertRaises(ConfigError) as error:
+                    self.generator.generate(self.routing, self.spec)
+
+                # Then
+                self.assertIn("conflicting services", str(error.exception))
+
+    def test_invalid_service_route_lists_are_rejected(self) -> None:
+        invalid: list[object] = [None, "getCamera", {}, [42], [""], ["a" * 65], ["camera.get"]]
+        for routes in invalid:
+            with self.subTest(routes=routes):
+                print()
+                # Given
+                self.routing.pop("routes", None)
+                self.routing["services"]["camera"]["routes"] = routes
+
+                # When
+                with self.assertRaises(ConfigError) as error:
+                    self.generator.generate(self.routing, self.spec)
+
+                # Then
+                self.assertIn("Service camera routes", str(error.exception))
+
+    def test_unknown_operation_in_service_list_is_rejected(self) -> None:
+        # Given
+        self.routing.pop("routes")
+        self.routing["services"]["camera"]["routes"] = ["unknown"]
+
+        # When
+        with self.assertRaises(ConfigError) as error:
+            self.generator.generate(self.routing, self.spec)
+
+        # Then
+        self.assertIn("Unknown operationId: unknown", str(error.exception))
+
+    def test_empty_service_lists_do_not_select_operations(self) -> None:
+        # Given
+        self.routing.pop("routes")
+        self.routing["services"]["camera"]["routes"] = []
+
+        # When
+        with self.assertRaises(ConfigError) as error:
+            self.generator.generate(self.routing, self.spec)
+
+        # Then
+        self.assertIn("routes must not be empty", str(error.exception))
+
     def test_security_plugins_come_from_injected_provider(self) -> None:
         # Given
         self.security_provider.generate.return_value = {"custom-auth": {"enabled": True}}

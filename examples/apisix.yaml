@@ -13,4 +13,8 @@ routes:
     oas-validator:
       spec_url: https://www.example.com/openapi.json
       verbose_errors: true
+    proxy-rewrite:
+      regex_uri:
+      - ^/(.*)$
+      - /api/$1
 #END

@@ -1,6 +1,6 @@
 [project]
 name = "apisix-config-generator"
-description = "A Python library for generating APISIX routing configuration from OpenAPI specification"
+description = "A tool for generating APISIX routing configuration from OpenAPI specification"
 authors = [
     { name = "Ferenc Nandor Janky & Attila Gombos", email = "info@effective-range.com" }
 ]
