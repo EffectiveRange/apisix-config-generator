@@ -145,6 +145,40 @@ but rejects conflicting `uri`, `regex_uri` or `use_real_request_uri_unsafe`
 settings when a nonempty prefix is enabled. Ensure `proxy-rewrite` is enabled
 in APISIX.
 
+### Stripping an upstream path prefix
+
+Set `strip_prefix` on a service to remove leading path segments before forwarding
+requests. The public route still matches the path in the OpenAPI specification:
+
+```yaml
+services:
+  camera-service:
+    url: http://camera-service:8080
+    strip_prefix: /api
+    routes: [getCamera]
+```
+
+For an OpenAPI path `/api/cameras/{cameraId}`, this forwards
+`/api/cameras/123` to `camera-service:8080/cameras/123`. The generated plugin is:
+
+```yaml
+proxy-rewrite:
+  regex_uri:
+    - ^/api(?:/(.*))?$
+    - /$1
+```
+
+Like `base_path`, `strip_prefix` supports a top-level per-route override; `""`
+or `/` disables an inherited value, and a single trailing slash is normalized
+away. The same static-path validation applies. The prefix must match complete
+leading segments of every selected operation; `/api` does not match `/apiv2`.
+A path equal to the prefix is rewritten to `/`.
+
+Both options can be combined: stripping happens first, then `base_path` is
+prepended. For example, `strip_prefix: /api` and `base_path: /internal` map
+`/api/cameras/123` to `/internal/cameras/123`. Path parameters and query strings
+are preserved. Conflicting manual `proxy-rewrite` URI settings are rejected.
+
 ## Python API
 
 `ConfigGenerator` is an abstract base class with a typed
