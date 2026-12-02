@@ -182,7 +182,7 @@ class OpenapiConfigGenerator(ConfigGenerator):
 
             plugins = copy.deepcopy(defaults)
             plugins.update(mapping(settings.get("plugins", {}), f"Plugins for {operation_id}"))
-            self._base_path(services[service], settings, operation_id, plugins)
+            self._rewrite_path(services[service], settings, operation_id, uri, plugins)
             plugins.update(self._security_provider.generate(operation.definition, routing, spec, operation_id, plugins))
 
             if plugins:
@@ -195,28 +195,39 @@ class OpenapiConfigGenerator(ConfigGenerator):
         self._log.info("Configuration generated", route_count=len(routes))
         return {"routes": routes}
 
-    def _base_path(
-        self, raw_service: object, settings: Mapping[str, object], operation_id: str, plugins: dict[str, object]
+    def _rewrite_path(
+        self, raw_service: object, settings: Mapping[str, object], operation_id: str,
+        uri: str, plugins: dict[str, object],
     ) -> None:
         service = mapping(raw_service, f"Service for {operation_id}")
-        base_path = settings.get("base_path", service.get("base_path", ""))
-        if not isinstance(base_path, str) or (
-            base_path not in {"", "/"} and (
-                not re.fullmatch(r"/[A-Za-z0-9._~/-]+", base_path)
-                or any(segment in {"", ".", ".."} for segment in base_path.strip("/").split("/"))
-                or "//" in base_path
-            )
-        ):
-            raise ConfigError(
-                f"Route {operation_id} base_path must be a static absolute path without empty or dot segments"
-            )
-        if not (prefix := base_path.rstrip("/")):
+        prefix = self._path_option(settings.get("base_path", service.get("base_path", "")), "base_path", operation_id)
+        strip = self._path_option(
+            settings.get("strip_prefix", service.get("strip_prefix", "")), "strip_prefix", operation_id
+        )
+        if strip and uri != strip and not uri.startswith(strip + "/"):
+            raise ConfigError(f"Route {operation_id} strip_prefix must match complete leading path segments")
+        if not prefix and not strip:
             return
         rewrite = mapping(plugins.get("proxy-rewrite", {}), f"proxy-rewrite for {operation_id}")
         if rewrite.keys() & {"uri", "regex_uri", "use_real_request_uri_unsafe"}:
-            raise ConfigError(f"Route {operation_id} base_path conflicts with proxy-rewrite URI settings")
-        rewrite["regex_uri"] = ["^/(.*)$", f"{prefix}/$1"]
+            option = "strip_prefix" if strip else "base_path"
+            raise ConfigError(f"Route {operation_id} {option} conflicts with proxy-rewrite URI settings")
+        pattern = rf"^{re.escape(strip)}(?:/(.*))?$" if strip else "^/(.*)$"
+        rewrite["regex_uri"] = [pattern, f"{prefix}/$1"]
         plugins["proxy-rewrite"] = rewrite
+
+    def _path_option(self, value: object, name: str, operation_id: str) -> str:
+        if not isinstance(value, str) or (
+            value not in {"", "/"} and (
+                not re.fullmatch(r"/[A-Za-z0-9._~/-]+", value)
+                or any(segment in {"", ".", ".."} for segment in value.strip("/").split("/"))
+                or "//" in value
+            )
+        ):
+            raise ConfigError(
+                f"Route {operation_id} {name} must be a static absolute path without empty or dot segments"
+            )
+        return value.rstrip("/")
 
     def _configured_routes(
         self, routing: Mapping[str, object], services: Mapping[str, object]

@@ -3,6 +3,7 @@ import copy
 import io
 import inspect
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -87,6 +88,97 @@ class TestGenerator(TestCase):
 
         # Then
         self.assertIn("security_provider", str(error.exception))
+
+    def test_strip_prefix_rewrites_upstream_path(self) -> None:
+        for path, request, strip, base, expected in [
+            ("/api/cameras/{cameraId}", "/api/cameras/123", "/api", "", "/cameras/123"),
+            ("/api/cameras/{cameraId}", "/api/cameras/123", "/api/", "/internal", "/internal/cameras/123"),
+            ("/api", "/api", "/api", "", "/"),
+            ("/api/", "/api/", "/api", "", "/"),
+            ("/v1.0/cameras", "/v1.0/cameras", "/v1.0", "", "/cameras"),
+        ]:
+            with self.subTest(path=path, strip=strip, base=base):
+                print()
+                # Given
+                self.spec["paths"] = {path: {"get": {"operationId": "getCamera"}}}
+                self.routing["services"]["camera"].update(strip_prefix=strip, base_path=base)
+                self.routing["plugins"] = {"proxy-rewrite": {"host": "camera.internal"}}
+                original = copy.deepcopy(self.routing)
+
+                # When
+                route = self.generator.generate(self.routing, self.spec)["routes"][0]
+
+                # Then
+                rewrite = route["plugins"]["proxy-rewrite"]
+                assert isinstance(rewrite, dict)
+                pattern, replacement = rewrite["regex_uri"]
+                translated = replacement.replace("$1", r"\g<1>")
+                self.assertEqual(re.sub(pattern, translated, request), expected)
+                self.assertEqual(rewrite["host"], "camera.internal")
+                self.assertEqual(route["uri"], path.replace("{cameraId}", ":cameraId"))
+                self.assertEqual(self.routing, original)
+
+    def test_route_strip_prefix_overrides_service_default(self) -> None:
+        for override in ["", "/", "/api/v1"]:
+            with self.subTest(override=override):
+                print()
+                # Given
+                self.spec["paths"] = {"/api/v1/cameras": {"get": {"operationId": "getCamera"}}}
+                self.routing["services"]["camera"]["strip_prefix"] = "/api"
+                self.routing["routes"]["getCamera"]["strip_prefix"] = override
+
+                # When
+                route = self.generator.generate(self.routing, self.spec)["routes"][0]
+
+                # Then
+                if override in {"", "/"}:
+                    self.assertNotIn("plugins", route)
+                else:
+                    self.assertEqual(route["plugins"]["proxy-rewrite"], {
+                        "regex_uri": ["^/api/v1(?:/(.*))?$", "/$1"],
+                    })
+
+    def test_strip_prefix_must_match_complete_leading_segments(self) -> None:
+        for path in ["/apiv2/cameras", "/cameras/api", "/{prefix}/cameras"]:
+            with self.subTest(path=path):
+                print()
+                # Given
+                self.spec["paths"] = {path: {"get": {"operationId": "getCamera"}}}
+                self.routing["services"]["camera"]["strip_prefix"] = "/api"
+
+                # When
+                with self.assertRaises(ConfigError) as error:
+                    self.generator.generate(self.routing, self.spec)
+
+                # Then
+                self.assertIn("strip_prefix must match complete leading path segments", str(error.exception))
+
+    def test_invalid_strip_prefix_is_rejected(self) -> None:
+        invalid: list[object] = [None, 42, "api", "/api//", "/../api", "/api?x=1", "/api/$1"]
+        for prefix in invalid:
+            with self.subTest(prefix=prefix):
+                print()
+                # Given
+                self.routing["services"]["camera"]["strip_prefix"] = prefix
+
+                # When
+                with self.assertRaises(ConfigError) as error:
+                    self.generator.generate(self.routing, self.spec)
+
+                # Then
+                self.assertIn("strip_prefix must be a static absolute path", str(error.exception))
+
+    def test_strip_prefix_rejects_conflicting_manual_rewrite(self) -> None:
+        # Given
+        self.routing["services"]["camera"]["strip_prefix"] = "/cameras"
+        self.routing["plugins"] = {"proxy-rewrite": {"uri": "/elsewhere"}}
+
+        # When
+        with self.assertRaises(ConfigError) as error:
+            self.generator.generate(self.routing, self.spec)
+
+        # Then
+        self.assertIn("strip_prefix conflicts", str(error.exception))
 
     def test_service_base_path_rewrites_upstream_uri(self) -> None:
         for base_path in ["/api", "/api/"]:
