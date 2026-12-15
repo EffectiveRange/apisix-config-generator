@@ -12,9 +12,9 @@ from .generator import OpenapiConfigGenerator, StandaloneConfig
 from .security import OpenapiSecurityProvider
 
 
-def load_document(source: str | Path) -> dict[str, object]:
+def load_document(source: str | Path, token: str | None = None) -> dict[str, object]:
     """Load a document using the default OpenAPI generator."""
-    return OpenapiConfigGenerator(OpenapiSecurityProvider()).load_document(source)
+    return OpenapiConfigGenerator(OpenapiSecurityProvider()).load_document(source, token=token)
 
 
 def generate(routing: Mapping[str, object], spec: Mapping[str, object]) -> StandaloneConfig:

@@ -9,6 +9,7 @@ maintainers = [
 ]
 dependencies = [
     "PyYAML",
+    "PyGithub",
     "python-context-logger@git+https://github.com/EffectiveRange/python-context-logger.git@v1.3.2"
 ]
 dynamic = ["version"]

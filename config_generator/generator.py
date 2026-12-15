@@ -2,6 +2,7 @@
 """Generate APISIX standalone routes from an OpenAPI document and routing map."""
 
 import copy
+import os
 import re
 import sys
 import tempfile
@@ -11,11 +12,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NotRequired, TypedDict
 from urllib.error import URLError
-from urllib.parse import urlsplit
-from urllib.request import urlopen
+from urllib.parse import quote, unquote, urlsplit
+from urllib.request import Request, urlopen
 
 import yaml
 from context_logger import get_logger
+from github import Auth, Github, GithubException
+from requests import RequestException
 from structlog.stdlib import BoundLogger
 
 from config_generator.common import ENVIRONMENT_VARIABLE, ConfigError, mapping
@@ -60,12 +63,19 @@ class ConfigGenerator(ABC):
     def generate(self, routing: Mapping[str, object], spec: Mapping[str, object]) -> StandaloneConfig:
         """Validate documents and generate routes without modifying the inputs."""
 
-    def load_document(self, source: str | Path) -> dict[str, object]:
-        self._log.debug("Loading document", source=str(source))
+    def load_document(self, source: str | Path, token: str | None = None) -> dict[str, object]:
+        self._log.info("Loading document", source=str(source), token="present" if token else "absent")
 
         try:
             if isinstance(source, str) and source.startswith(("https://", "http://")):
-                with urlopen(source, timeout=30) as response:
+                token = self._resolve_token(token) if token is not None else None
+                asset_url = self._github_release_asset(source, token)
+                request: str | Request = source
+
+                if token is not None or asset_url is not None:
+                    request = self._http_request(asset_url or source, token, "application/octet-stream")
+
+                with urlopen(request, timeout=30) as response:
                     content = response.read().decode("utf-8-sig")
             else:
                 content = Path(source).read_text(encoding="utf-8-sig")
@@ -74,23 +84,76 @@ class ConfigGenerator(ABC):
             self._log.error("Document loading failed", error=str(error), source=str(source))
             raise
 
+    def _http_request(self, source: str, token: str | None, accept: str) -> Request:
+        request = Request(source, headers={"Accept": accept})
+
+        if token is not None:
+            # Release assets redirect to signed URLs that must not receive the token.
+            request.add_unredirected_header("Authorization", f"Bearer {token}")
+        return request
+
+    def _github_release_asset(self, source: str, token: str | None) -> str | None:
+        url = urlsplit(source)
+
+        if url.netloc.lower() != "github.com":
+            return None
+
+        match = re.fullmatch(r"/([^/]+)/([^/]+)/releases/download/([^/]+)/([^/]+)", url.path)
+        if match is None:
+            return None
+
+        owner, repo, tag, asset_name = (unquote(part) for part in match.groups())
+        repository_url = f"https://api.github.com/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+
+        try:
+            with Github(auth=Auth.Token(token) if token is not None else None, timeout=30) as github:
+                release = github.get_repo(f"{owner}/{repo}").get_release(tag)
+
+                for asset in release.get_assets():
+                    if asset.name == asset_name:
+                        return f"{repository_url}/releases/assets/{asset.id}"
+        except (GithubException, RequestException) as error:
+            raise ConfigError(f"GitHub release lookup failed: {error}") from error
+
+        raise ConfigError(f"GitHub release asset {asset_name!r} not found in release {tag!r}")
+
+    def _resolve_token(self, token: str) -> str:
+        if re.fullmatch(ENVIRONMENT_VARIABLE, token):
+            name = token[3:-2]
+            if name not in os.environ:
+                raise ConfigError(f"api.token environment variable {name} is not set")
+            token = os.environ[name]
+        elif "${" in token:
+            raise ConfigError("api.token must use a complete environment placeholder: ${{NAME}}")
+        if not re.fullmatch(r"[\x21-\x7e]+", token):
+            raise ConfigError("api.token must be a nonempty token without whitespace or control characters")
+
+        return token
+
     def generate_file(self, routing_path: Path, output_path: Path) -> None:
         routing = self.load_document(routing_path)
 
         try:
-            if not isinstance(source := mapping(routing.get("api"), "api").get("spec"), str) or not source:
+            api = mapping(routing.get("api"), "api")
+            if not isinstance(source := api.get("spec"), str) or not source:
                 raise ConfigError("api.spec must be a local path or HTTP(S) URL")
 
             spec_source: str | Path = source
+            token: str | None = None
+
             if not source.startswith(("https://", "http://")):
                 spec_source = routing_path.resolve().parent / source
+            elif "token" in api:
+                if not isinstance(value := api["token"], str):
+                    raise ConfigError("api.token must be a string")
+                token = value
         except (OSError, ValueError) as error:
             self._log.error(
                 "Configuration generation failed", error=str(error), routing=str(routing_path), output=str(output_path)
             )
             raise
 
-        config = self.generate(routing, self.load_document(spec_source))
+        config = self.generate(routing, self.load_document(spec_source, token=token))
 
         self.write_config(config, output_path)
 
