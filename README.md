@@ -81,6 +81,34 @@ The `operationId` selects the route, `{cameraId}` becomes an APISIX path
 parameter, and the service URL supplies the upstream scheme and `host:port`.
 Only operations listed in `routing.yaml` are exposed.
 
+### Fetching a private OpenAPI specification
+
+For an HTTP(S) `api.spec`, set `api.token` to send an
+`Authorization: Bearer <token>` header. A literal token or a complete
+`${{NAME}}` environment placeholder is accepted:
+
+```yaml
+api:
+  spec: https://github.com/OWNER/REPO/releases/download/TAG/openapi.yaml
+  token: "${{GITHUB_TOKEN}}"
+```
+
+GitHub release download URLs are automatically resolved with PyGithub through the
+release-by-tag API, using the owner, repository, tag and asset name from the URL. The matching
+asset is then downloaded from its asset API URL. URL-encoded tags and asset names
+are supported; a missing release or asset fails explicitly. Both requests use
+`api.token` when supplied. Direct asset API URLs such as
+`https://api.github.com/repos/OWNER/REPO/releases/assets/ASSET_ID` also work.
+Asset downloads and other authenticated requests include
+`Accept: application/octet-stream` to download the asset rather than its metadata.
+Use a token with read access to the repository's contents.
+
+The generator resolves `GITHUB_TOKEN` from its own environment at generation
+time; unset or empty values fail explicitly. This differs from upstream and
+IDP placeholders, which are preserved for APISIX. The token is not written to
+the generated configuration or forwarded on redirects to signed download URLs.
+`api.token` is ignored for local specification files. Do not commit real tokens.
+
 ### Associating routes with services
 
 List operationIds under `services.<name>.routes` to group routes by service,

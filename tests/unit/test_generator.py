@@ -11,9 +11,12 @@ from collections.abc import Callable
 from typing import Any
 from unittest.mock import MagicMock, patch
 from urllib.error import URLError
+from urllib.request import HTTPRedirectHandler, Request
 from unittest import TestCase
 
 import yaml
+from github import Auth, GithubException
+from requests import RequestException
 
 from config_generator import (
     ConfigError,
@@ -919,6 +922,263 @@ class TestGenerator(TestCase):
                 content = output.read_text(encoding="utf-8")
                 self.assertTrue(content.endswith("#END\n"))
                 self.assertEqual(yaml.safe_load(content), self.generator.generate(self.routing, self.spec))
+
+    def test_cli_fetches_spec_with_literal_or_environment_token(self) -> None:
+        for token in ["test-token", "${{GITHUB_TOKEN}}"]:
+            with self.subTest(token=token), tempfile.TemporaryDirectory() as directory:
+                print()
+                # Given
+                root = Path(directory)
+                routing = root / "routing.yaml"
+                output = root / "apisix.yaml"
+                source = "https://api.github.com/repos/owner/repo/releases/assets/123"
+                self.routing["api"] = {"spec": source, "token": token}
+                routing.write_text(yaml.safe_dump(self.routing), encoding="utf-8")
+                with (
+                    patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+                    patch("config_generator.generator.urlopen") as fetch,
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    fetch.return_value.__enter__.return_value.read.return_value = yaml.safe_dump(self.spec).encode()
+
+                    # When
+                    result = main(["--routing", str(routing), "--output", str(output)])
+
+                # Then
+                self.assertEqual(result, 0)
+                fetch.assert_called_once()
+                request = fetch.call_args.args[0]
+                self.assertIsInstance(request, Request)
+                self.assertEqual(request.full_url, source)
+                self.assertEqual(request.get_header("Authorization"), "Bearer test-token")
+                self.assertEqual(request.get_header("Accept"), "application/octet-stream")
+                self.assertEqual(fetch.call_args.kwargs, {"timeout": 30})
+                redirected = HTTPRedirectHandler().redirect_request(
+                    request, None, 302, "Found", {}, "https://release-assets.githubusercontent.com/asset"
+                )
+                self.assertIsNotNone(redirected)
+                self.assertIsNone(redirected.get_header("Authorization"))
+                content = output.read_text(encoding="utf-8")
+                self.assertNotIn("test-token", content)
+                self.assertNotIn("GITHUB_TOKEN", content)
+                self.assertEqual(yaml.safe_load(content), self.generator.generate(self.routing, self.spec))
+
+    def test_invalid_remote_tokens_fail_before_fetch_and_preserve_output(self) -> None:
+        for token in [
+            None, 42, False, {}, "", "secret\nvalue", "secret value",
+            "${{MISSING_TOKEN}}", "${{EMPTY_TOKEN}}", "${{BAD-NAME}}", "prefix-${{GITHUB_TOKEN}}",
+        ]:
+            with self.subTest(token=token), tempfile.TemporaryDirectory() as directory:
+                print()
+                # Given
+                root = Path(directory)
+                routing = root / "routing.yaml"
+                output = root / "apisix.yaml"
+                self.routing["api"] = {"spec": "https://example.com/openapi.yaml", "token": token}
+                routing.write_text(yaml.safe_dump(self.routing), encoding="utf-8")
+                output.write_text("existing configuration", encoding="utf-8")
+                with (
+                    patch.dict(os.environ, {"EMPTY_TOKEN": ""}, clear=True),
+                    patch("config_generator.generator.urlopen") as fetch,
+                    patch("config_generator.generator.get_logger") as logger,
+                ):
+                    generator = OpenapiConfigGenerator(self.security_provider)
+
+                    # When
+                    with self.assertRaisesRegex(ConfigError, "api.token"):
+                        generator.generate_file(routing, output)
+
+                    # Then
+                    fetch.assert_not_called()
+                    logger.return_value.error.assert_called_once()
+                    self.assertNotIn("secret", str(logger.return_value.mock_calls))
+                self.assertEqual(output.read_text(encoding="utf-8"), "existing configuration")
+
+    def test_github_release_download_url_is_resolved_to_asset_api_url(self) -> None:
+        for token in [None, "test-token", "${{GITHUB_TOKEN}}"]:
+            for tag, filename, encoded_tag, encoded_filename in [
+                ("v0.4.0", "effective-range-api_0.4.0.yaml", "v0.4.0", "effective-range-api_0.4.0.yaml"),
+                ("release/v1", "api spec+.yaml", "release%2Fv1", "api%20spec%2B.yaml"),
+            ]:
+                with self.subTest(token=token, tag=tag), tempfile.TemporaryDirectory() as directory:
+                    print()
+                    # Given
+                    root = Path(directory)
+                    routing = root / "routing.yaml"
+                    output = root / "apisix.yaml"
+                    repository = "https://api.github.com/repos/EffectiveRange/effective-range-api"
+                    source = (
+                        "https://github.com/EffectiveRange/effective-range-api"
+                        f"/releases/download/{encoded_tag}/{encoded_filename}"
+                    )
+                    self.routing["api"] = {"spec": source}
+                    if token is not None:
+                        self.routing["api"]["token"] = token
+                    routing.write_text(yaml.safe_dump(self.routing), encoding="utf-8")
+                    with (
+                        patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+                        patch("config_generator.generator.Github") as github,
+                        patch("config_generator.generator.urlopen") as fetch,
+                        contextlib.redirect_stdout(io.StringIO()),
+                    ):
+                        client = github.return_value.__enter__.return_value
+                        release = client.get_repo.return_value.get_release.return_value
+                        release.get_assets.return_value = [
+                            MagicMock(name="other asset", id=123),
+                            MagicMock(id=813614284),
+                        ]
+                        release.get_assets.return_value[0].name = "other.yaml"
+                        release.get_assets.return_value[1].name = filename
+                        fetch.return_value.__enter__.return_value.read.return_value = yaml.safe_dump(self.spec).encode()
+
+                        # When
+                        result = main(["--routing", str(routing), "--output", str(output)])
+
+                    # Then
+                    self.assertEqual(result, 0)
+                    client.get_repo.assert_called_once_with("EffectiveRange/effective-range-api")
+                    client.get_repo.return_value.get_release.assert_called_once_with(tag)
+                    release.get_assets.assert_called_once_with()
+                    github.assert_called_once()
+                    self.assertEqual(github.call_args.kwargs["timeout"], 30)
+                    auth = github.call_args.kwargs["auth"]
+                    if token is None:
+                        self.assertIsNone(auth)
+                    else:
+                        self.assertIsInstance(auth, Auth.Token)
+                        self.assertEqual(auth.token, "test-token")
+                    github.return_value.__exit__.assert_called_once()
+                    fetch.assert_called_once()
+                    download = fetch.call_args.args[0]
+                    self.assertEqual(download.full_url, f"{repository}/releases/assets/813614284")
+                    self.assertEqual(download.get_header("Accept"), "application/octet-stream")
+                    for call in fetch.call_args_list:
+                        self.assertEqual(call.kwargs, {"timeout": 30})
+                        request = call.args[0]
+                        expected_auth = "Bearer test-token" if token is not None else None
+                        self.assertEqual(request.get_header("Authorization"), expected_auth)
+                        redirected = HTTPRedirectHandler().redirect_request(
+                            request, None, 302, "Found", {}, "https://release-assets.githubusercontent.com/asset"
+                        )
+                        self.assertIsNone(redirected.get_header("Authorization"))
+                    self.assertEqual(
+                        yaml.safe_load(output.read_text(encoding="utf-8")),
+                        self.generator.generate(self.routing, self.spec),
+                    )
+
+    def test_github_release_resolution_errors_preserve_existing_output(self) -> None:
+        for asset_names in [[], ["other.yaml"]]:
+            with self.subTest(asset_names=asset_names), tempfile.TemporaryDirectory() as directory:
+                print()
+                # Given
+                root = Path(directory)
+                routing = root / "routing.yaml"
+                output = root / "apisix.yaml"
+                self.routing["api"]["spec"] = "https://github.com/owner/repo/releases/download/v1/openapi.yaml"
+                routing.write_text(yaml.safe_dump(self.routing), encoding="utf-8")
+                output.write_text("existing configuration", encoding="utf-8")
+                with (
+                    patch("config_generator.generator.Github") as github,
+                    patch("config_generator.generator.urlopen") as fetch,
+                ):
+                    client = github.return_value.__enter__.return_value
+                    assets = [MagicMock() for _ in asset_names]
+                    for asset, name in zip(assets, asset_names):
+                        asset.name = name
+                    client.get_repo.return_value.get_release.return_value.get_assets.return_value = assets
+
+                    # When
+                    with self.assertRaisesRegex(ConfigError, "not found"):
+                        self.generator.generate_file(routing, output)
+
+                    # Then
+                    fetch.assert_not_called()
+                    github.return_value.__exit__.assert_called_once()
+                self.assertEqual(output.read_text(encoding="utf-8"), "existing configuration")
+
+    def test_github_release_lookup_errors_are_logged_and_reraised(self) -> None:
+        for failure in [
+            GithubException(404, {"message": "Not Found"}),
+            GithubException(403, {"message": "Forbidden"}),
+            RequestException("connection failed"),
+        ]:
+            with self.subTest(failure=failure), patch("config_generator.generator.get_logger") as logger:
+                print()
+                # Given
+                generator = OpenapiConfigGenerator(self.security_provider)
+                source = "https://github.com/owner/repo/releases/download/v1/openapi.yaml"
+                with (
+                    patch("config_generator.generator.Github") as github,
+                    patch("config_generator.generator.urlopen") as fetch,
+                ):
+                    client = github.return_value.__enter__.return_value
+                    client.get_repo.return_value.get_release.side_effect = failure
+
+                    # When
+                    with self.assertRaisesRegex(ConfigError, "GitHub release lookup failed") as error:
+                        generator.load_document(source)
+
+                # Then
+                self.assertIs(error.exception.__cause__, failure)
+                fetch.assert_not_called()
+                github.return_value.__exit__.assert_called_once()
+                logger.return_value.error.assert_called_once_with(
+                    "Document loading failed", error=str(error.exception), source=source
+                )
+
+    def test_other_urls_are_not_resolved_as_github_release_assets(self) -> None:
+        for source in [
+            "https://example.com/owner/repo/releases/download/v1/openapi.yaml",
+            "https://github.com.example.com/owner/repo/releases/download/v1/openapi.yaml",
+            "https://github.com/owner/repo/blob/main/openapi.yaml",
+            "https://api.github.com/repos/owner/repo/releases/assets/123",
+        ]:
+            with self.subTest(source=source), patch("config_generator.generator.urlopen") as fetch:
+                print()
+                # Given
+                fetch.return_value.__enter__.return_value.read.return_value = yaml.safe_dump(self.spec).encode()
+
+                # When
+                result = self.generator.load_document(source)
+
+                # Then
+                self.assertEqual(result, self.spec)
+                fetch.assert_called_once_with(source, timeout=30)
+
+    def test_compatibility_loader_accepts_token(self) -> None:
+        # Given
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            patch("config_generator.generator.urlopen") as fetch,
+        ):
+            fetch.return_value.__enter__.return_value.read.return_value = b"openapi: 3.1.0\npaths: {}\n"
+
+            # When
+            result = load_document("https://example.com/openapi.yaml", token="${{GITHUB_TOKEN}}")
+
+        # Then
+        self.assertEqual(result, {"openapi": "3.1.0", "paths": {}})
+        self.assertEqual(fetch.call_args.args[0].get_header("Authorization"), "Bearer test-token")
+
+    def test_local_spec_ignores_token_and_preserves_runtime_placeholders(self) -> None:
+        # Given
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            routing = root / "routing.yaml"
+            output = root / "apisix.yaml"
+            self.routing["api"]["token"] = "${{MISSING_TOKEN}}"
+            self.routing["services"]["camera"]["url"] = "http://${{CAMERA_SERVICE_ADDR}}"
+            routing.write_text(yaml.safe_dump(self.routing), encoding="utf-8")
+            (root / "openapi.yaml").write_text(yaml.safe_dump(self.spec), encoding="utf-8")
+
+            with patch.dict(os.environ, {}, clear=True), patch("config_generator.generator.urlopen") as fetch:
+
+                # When
+                self.generator.generate_file(routing, output)
+
+            # Then
+            fetch.assert_not_called()
+            self.assertIn("${{CAMERA_SERVICE_ADDR}}", output.read_text(encoding="utf-8"))
 
     def test_load_local_document_with_bom_and_string_path(self) -> None:
         # Given
