@@ -7,9 +7,9 @@
 | config\_generator/\_\_init\_\_.py |        5 |        0 |        0 |        0 |    100% |           |
 | config\_generator/cli.py          |       25 |        0 |        0 |        0 |    100% |           |
 | config\_generator/common.py       |       11 |        0 |        6 |        0 |    100% |           |
-| config\_generator/generator.py    |      203 |        0 |       80 |        1 |     99% | 123-\>126 |
+| config\_generator/generator.py    |      251 |        0 |      104 |        1 |     99% | 186-\>189 |
 | config\_generator/security.py     |      109 |        0 |       64 |        0 |    100% |           |
-| **TOTAL**                         |  **353** |    **0** |  **150** |    **1** | **99%** |           |
+| **TOTAL**                         |  **401** |    **0** |  **174** |    **1** | **99%** |           |
 
 
 ## Setup coverage badge
